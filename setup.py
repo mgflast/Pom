@@ -27,6 +27,7 @@ setup(
         "starfile",
         "tqdm",
         "mrcfile",
+        "zarrfile>=0.1.0",
         "scipy",
         "glfw",
         "pyopengl",

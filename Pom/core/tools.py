@@ -1,12 +1,55 @@
 import os, json, glob, re
 import pandas as pd
 import starfile
-import mrcfile
+import zarrfile as mrcfile   # mrcfile's API; also reads .zarr stores (Ais/easymode segment --format zarr)
 import numpy as np
 from multiprocessing import Pool
 from tqdm import tqdm
 import pandas as pd
 from scipy import ndimage
+
+# Tomograms and segmentations are .mrc files or .zarr stores (directories). A segmentation's values
+# are 0-127 when it is int8 (the Ais/easymode default), 0.0-1.0 when it is float, and 0-255 for any
+# other integer type (uint16 from Ais up to 1.2.43, uint8, int16).
+PLACEHOLDER_SHAPE = (10, 10, 10)   # the claim file Ais/easymode write while a tomogram is being segmented
+
+
+def glob_volumes(pattern):
+    """glob for a pattern ending in '.mrc', returning the matching .mrc files and .zarr stores. Where a
+    volume exists as both, only the more recently written one is returned."""
+    stem = pattern[:-len('.mrc')] if pattern.endswith('.mrc') else pattern
+    newest = {}
+    for p in glob.glob(stem + '.mrc') + glob.glob(stem + '.zarr'):
+        key = os.path.splitext(p)[0]
+        if key not in newest or os.path.getmtime(p) > os.path.getmtime(newest[key]):
+            newest[key] = p
+    return sorted(newest.values())
+
+
+def find_volume(path):
+    """The existing volume for a path written as '<name>.mrc': the .mrc, else the .zarr, else None."""
+    stem = path[:-len('.mrc')] if path.endswith('.mrc') else path
+    for candidate in (stem + '.mrc', stem + '.zarr'):
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def strip_volume_ext(name):
+    for ext in ('.mrc', '.zarr'):
+        if name.endswith(ext):
+            return name[:-len(ext)]
+    return name
+
+
+def seg_scale(dtype):
+    """The value that means 'certainly this feature' in a segmentation of this dtype."""
+    dtype = np.dtype(dtype)
+    if dtype == np.int8:
+        return 127.0
+    if dtype.kind == 'f':
+        return 1.0
+    return 255.0
 
 def available_cpus():
     """CPUs this process may use. On a cluster, os.cpu_count() reports the whole node rather than
@@ -196,22 +239,22 @@ def initialize():
 def get_tomogram_by_name(tomo):
     config = get_config()
     for src in config['tomogram_sources']:
-        path = os.path.join(src, f'{tomo}.mrc')
-        if os.path.isfile(path):
+        path = find_volume(os.path.join(src, f'{tomo}.mrc'))
+        if path:
             return path
         path = os.path.join(src, f'{tomo}')
-        if os.path.isfile(path):
+        if os.path.isfile(path) or (tomo.endswith('.zarr') and os.path.isdir(path)):
             return path
     return None
 
 def get_segmentation_for_tomogram(tomo, feature):
     config = get_config()
     for src in config['segmentation_sources']:
-        path = os.path.join(src, f'{tomo}__{feature}.mrc')
-        if os.path.isfile(path):
+        path = find_volume(os.path.join(src, f'{tomo}__{feature}.mrc'))
+        if path:
             return path
-        path = os.path.join(src, f'{tomo.replace(".mrc", "")}__{feature}.mrc')
-        if os.path.isfile(path):
+        path = find_volume(os.path.join(src, f'{strip_volume_ext(tomo)}__{feature}.mrc'))
+        if path:
             return path
     return None
 
@@ -228,7 +271,7 @@ def collect_tomogram_names(config):
     counts = {}
     n_files = 0
     for src in config['tomogram_sources']:
-        for t in glob.glob(os.path.join(src, '*.mrc')):
+        for t in glob_volumes(os.path.join(src, '*.mrc')):
             n_files += 1
             name = str(os.path.splitext(os.path.basename(t))[0])
             if name not in counts:
@@ -268,7 +311,7 @@ def describe_name_collisions(config):
     sources = config['tomogram_sources']
     where = {}
     for src in sources:
-        for t in glob.glob(os.path.join(src, '*.mrc')):
+        for t in glob_volumes(os.path.join(src, '*.mrc')):
             name = str(os.path.splitext(os.path.basename(t))[0])
             where.setdefault(name, []).append(src)
 
@@ -327,7 +370,7 @@ def create_source_subsets(config):
                 n += 1
             name = f'{name}_{n}'
         used.add(name)
-        paths = sorted(glob.glob(os.path.join(src, '*.mrc')))
+        paths = sorted(glob_volumes(os.path.join(src, '*.mrc')))
         if not paths:
             continue
         with open(os.path.join(subsets_dir, f'{name}.txt'), 'w') as f:
@@ -345,8 +388,8 @@ def list_sources():
     if not config['tomogram_sources']:
         print("  (none)")
     for src in config['tomogram_sources']:
-        n_mrc = len(glob.glob(os.path.join(src, '*.mrc')))
-        print(f"  {n}. {src} - {n_mrc} .mrc files")
+        n_mrc = len(glob_volumes(os.path.join(src, '*.mrc')))
+        print(f"  {n}. {src} - {n_mrc} volumes (.mrc / .zarr)")
         n += 1
     if len(config['tomogram_sources']) > 1:
         tomo_names, n_files, _ = collect_tomogram_names(config)
@@ -361,7 +404,7 @@ def list_sources():
     if not config['segmentation_sources']:
         print("  (none)")
     for src in config['segmentation_sources']:
-        n_seg = len(glob.glob(os.path.join(src, '*__*.mrc')))
+        n_seg = len(glob_volumes(os.path.join(src, '*__*.mrc')))
         print(f"  {n}. {src} - {n_seg} segmentation volumes")
         n += 1
     print()
@@ -427,9 +470,15 @@ def remove_source(tomogram_source=None, segmentation_source=None, index=None):
     list_sources()
 
 def _is_placeholder(path, threshold_kb=10):
+    """The claim file Ais/easymode write while segmenting, not a segmentation. A .mrc by its size; a
+    .zarr store by its shape, because zarr skips all-zero chunks, so an empty but real segmentation
+    can be tiny. A store whose header cannot be read is unfinished."""
     try:
+        if os.path.isdir(path):
+            with mrcfile.open(path, header_only=True) as m:
+                return (int(m.header.nz), int(m.header.ny), int(m.header.nx)) == PLACEHOLDER_SHAPE
         return os.path.getsize(path) < threshold_kb * 1024
-    except OSError:
+    except Exception:
         return True
 
 
@@ -439,22 +488,17 @@ def _process_segmentation(args):
         if _is_placeholder(seg_file):
             return None
 
-        volume = mrcfile.mmap(seg_file).data
+        with mrcfile.mmap(seg_file) as m:
+            volume = np.asarray(m.data)
 
-        if volume[0, 0, 0] == -1:
-            return None
+            if volume[0, 0, 0] == -1:
+                return None
 
-        if volume.dtype == np.float32:
-            max_val = 1.0
-            volume = np.where(volume == 2, 0, volume)  # little hack for easymode 3D training data + pom visualization. to be removed, eventually
-        elif volume.dtype == np.int8:
-            max_val = 127
-        elif volume.dtype == np.uint16:
-            max_val = 255
-        else:
-            max_val = float(np.iinfo(volume.dtype).max)
+            max_val = seg_scale(volume.dtype)
+            if volume.dtype.kind == 'f':
+                volume = np.where(volume == 2, 0, volume)  # little hack for easymode 3D training data + pom visualization. to be removed, eventually
 
-        val = np.sum(volume) / max_val / np.prod(volume.shape) * 100.0
+            val = np.sum(volume) / max_val / np.prod(volume.shape) * 100.0
 
         return (tomo_name, feature_name, val)
     except:
@@ -477,7 +521,7 @@ def summarize(overwrite=True, target_feature=None, workers=None):
     for tomo_name in tomo_names:
         for src in config['segmentation_sources']:
             pattern = os.path.join(src, f'{tomo_name}__{feature_key}.mrc')
-            total_segmentations += len(glob.glob(pattern))
+            total_segmentations += len(glob_volumes(pattern))
 
     print(f"Found {describe_tomogram_count(len(tomo_names), n_files, max_flavours)}, {total_segmentations} segmentation volumes.")
     for line in describe_name_collisions(config):
@@ -501,7 +545,7 @@ def summarize(overwrite=True, target_feature=None, workers=None):
         segmentations = {}
         for src in config['segmentation_sources']:
             pattern = os.path.join(src, f'{tomo_name}__{feature_key}.mrc')
-            for seg_path in glob.glob(pattern):
+            for seg_path in glob_volumes(pattern):
                 # Split on the LAST '__': tomogram names may themselves contain '__'
                 # (e.g. 065_MIM029_3__lam9_ts_009_10.00Apx), while a feature is a single
                 # label, so the feature is always the final '__'-delimited segment.
@@ -567,11 +611,8 @@ def summarize_star(star_path, tomo_col=None, column_name=None, substitutions=Non
 
     valid_tomos = set()
     for src in config['tomogram_sources']:
-        for t in glob.glob(os.path.join(src, '*.mrc')):
-            name = os.path.basename(t)
-            if name.endswith('.mrc'):
-                name = name[:-4]
-            valid_tomos.add(str(name))
+        for t in glob_volumes(os.path.join(src, '*.mrc')):
+            valid_tomos.add(str(strip_volume_ext(os.path.basename(t))))
 
     counts = {}
     all_star_tomos = set()
@@ -580,10 +621,7 @@ def summarize_star(star_path, tomo_col=None, column_name=None, substitutions=Non
         if substitutions:
             for search, replace in [s.split(':', 1) for s in substitutions]:
                 name = name.replace(search, replace)
-        name = os.path.basename(name)
-        if name.endswith('.mrc'):
-            name = name[:-4]
-        name = str(name)
+        name = str(strip_volume_ext(os.path.basename(name)))
         all_star_tomos.add(name)
         if name in valid_tomos:
             counts[name] = counts.get(name, 0) + 1
@@ -663,7 +701,7 @@ def density_projection_targets(sources):
     targets = []
     for src, flavour in zip(sources, flavours):
         names_here = []
-        for tomo_path in sorted(glob.glob(os.path.join(src, '*.mrc'))):
+        for tomo_path in sorted(glob_volumes(os.path.join(src, '*.mrc'))):
             name = str(os.path.splitext(os.path.basename(tomo_path))[0])
             names_here.append(name)
             targets.append((tomo_path, name, flavour if name in claimed else 'density'))
@@ -684,8 +722,8 @@ def _process_projection(args):
             slice_data = np.zeros_like(slice_data, dtype=np.uint8) if denom == 0 else ((slice_data - p_low) / denom * 255).astype(np.uint8)
         else:
             volume = mrcfile.read(file_path)
-            max_value = 127 if volume.dtype == np.int8 else 255 if volume.dtype == np.uint16 else 1.0
-            if max_value == 1.0:
+            max_value = seg_scale(volume.dtype)
+            if volume.dtype.kind == 'f':
                 volume[volume == 2] = 0
             volume[volume < max_value / 2] = 0
             slice_data = np.sum(volume, axis=0)
@@ -715,7 +753,7 @@ def projections(overwrite=False, workers=None):
             tasks.append((tomo_path, output_path, True))
 
     for src in config['segmentation_sources']:
-        for seg_path in glob.glob(os.path.join(src, '*__*.mrc')):
+        for seg_path in glob_volumes(os.path.join(src, '*__*.mrc')):
             if _is_placeholder(seg_path):
                 continue
             seg_filename = os.path.splitext(os.path.basename(seg_path))[0]
@@ -764,10 +802,8 @@ def _bin_surface_volume(data, bin_factor):
     """Bin a segmentation volume for surface meshing. Normalizes dtype-specific scales to 0..1
     so the binned float32 volume can be marching-cubes'd with the standard 0..1 threshold,
     bypassing SurfaceModel's per-dtype level remapping (which doesn't fire on float32 input)."""
-    if data.dtype == np.int8:
-        data = data.astype(np.float32) / 127.0
-    elif data.dtype == np.uint16:
-        data = data.astype(np.float32) / 255.0
+    if data.dtype.kind != 'f':
+        data = data.astype(np.float32) / seg_scale(data.dtype)
     else:
         data = data.astype(np.float32)
         data[data == 2] = 0  # same easymode hack as in SurfaceModel, which would otherwise run after pooling
@@ -795,8 +831,8 @@ def _build_renderables(features_to_render, tomo_name, config, feature_library, s
 
         seg_path = None
         for src in config['segmentation_sources']:
-            path = os.path.join(src, f'{tomo_name}__{feature}.mrc')
-            if os.path.exists(path):
+            path = find_volume(os.path.join(src, f'{tomo_name}__{feature}.mrc'))
+            if path:
                 seg_path = path
                 break
 
@@ -1166,7 +1202,7 @@ def _build_sampler_mask(sampler, tomo_name, apix):
     if seg_path is None:
         return None
     seg = mrcfile.read(seg_path)
-    norm = 127 if seg.dtype == np.int8 else 255 if seg.dtype == np.uint16 else 1.0
+    norm = seg_scale(seg.dtype)
     seg_f = seg.astype(np.float32) / norm
 
     if sigma_A > 0:
@@ -1251,9 +1287,7 @@ def _resolve_subset_or_tomogram(arg):
                 if not line:
                     continue
                 base = line.replace('\\', '/').rsplit('/', 1)[-1]
-                if base.endswith('.mrc'):
-                    base = base[:-4]
-                names.append(base)
+                names.append(strip_volume_ext(base))
         return names, True
     return [arg], False
 
@@ -1301,11 +1335,11 @@ def create_mask(name, samplers, output_dir=None, dust=0.0, subset=None, workers=
     else:
         tomos = set()
         for src in config.get('tomogram_sources', []):
-            for p in glob.glob(os.path.join(src, '*.mrc')):
+            for p in glob_volumes(os.path.join(src, '*.mrc')):
                 tomos.add(os.path.splitext(os.path.basename(p))[0])
         # Also include any tomograms that only show up in segmentation sources.
         for src in config['segmentation_sources']:
-            for p in glob.glob(os.path.join(src, '*__*.mrc')):
+            for p in glob_volumes(os.path.join(src, '*__*.mrc')):
                 tomos.add(os.path.splitext(os.path.basename(p))[0].rsplit('__', 1)[0])  # strip the last '__<feature>'
         tomograms = sorted(tomos)
 
@@ -1475,7 +1509,7 @@ def _contextualize_job(df, samplers_parsed, tomogram_name, coords_angpix, binnin
                 continue
 
             segmentation_volume = mrcfile.read(segmentation_path)
-            normalization_value = 127 if segmentation_volume.dtype == np.int8 else 255 if segmentation_volume.dtype == np.uint16 else 1.0
+            normalization_value = seg_scale(segmentation_volume.dtype)
             indices = spherical_mask(radius, apix)
 
             context_values = np.full(len(coordinates), np.nan, dtype=np.float32)
@@ -1504,7 +1538,7 @@ def _contextualize_job(df, samplers_parsed, tomogram_name, coords_angpix, binnin
                 continue
 
             segmentation_volume = mrcfile.read(segmentation_path)
-            normalization_value = 127 if segmentation_volume.dtype == np.int8 else 255 if segmentation_volume.dtype == np.uint16 else 1.0
+            normalization_value = seg_scale(segmentation_volume.dtype)
             if offset != 0.0 and axes is not None:
                 offset_coordinates = coordinates + axes * (offset / apix)
             else:
@@ -1586,7 +1620,7 @@ def contextualize_starfile(star_path, samplers, tomogram_name=None, substitution
         n_feature_volumes = 0
         for src in seg_sources:
             pattern = os.path.join(src, f'*__{f}.mrc')
-            n_feature_volumes += len(glob.glob(pattern))
+            n_feature_volumes += len(glob_volumes(pattern))
         if n_feature_volumes == 0:
             print(f'\033[33mNo segmentation volumes found for feature "{f}" — skipping this sampler.\033[0m')
             skip_features.add(f)

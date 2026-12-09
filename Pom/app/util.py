@@ -56,8 +56,11 @@ def list_subsets():
 
 def subset_tomo_name(entry):
     """Return the bare tomogram name from a subset entry (full path or plain name)."""
-    base = entry.replace('\\', '/').rsplit('/', 1)[-1]
-    return base[:-4] if base.endswith('.mrc') else base
+    base = entry.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1]
+    for ext in ('.mrc', '.zarr'):
+        if base.endswith(ext):
+            return base[:-len(ext)]
+    return base
 
 def _migrate_subset_to_full_paths(path, entries):
     # backwards compatibility (260331): rewrite plain tomo names to full paths on first read

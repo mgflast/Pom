@@ -112,8 +112,11 @@ if st.session_state.subset != "all":
     subset_txt = os.path.join("pom", "subsets", f"{st.session_state.subset}.txt")
     with open(subset_txt, "r") as f:
         def _tomo_name(entry):
-            base = entry.replace('\\', '/').rsplit('/', 1)[-1]
-            return base[:-4] if base.endswith('.mrc') else base
+            base = entry.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1]
+            for ext in ('.mrc', '.zarr'):
+                if base.endswith(ext):
+                    return base[:-len(ext)]
+            return base
         subset_tomos = {_tomo_name(line.strip()) for line in f if line.strip()}
     tomogram_names = [name for name in tomogram_names if name in subset_tomos]
 

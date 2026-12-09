@@ -498,17 +498,20 @@ class Renderer:
         return image
 
 
+def _seg_scale(dtype):
+    """The value that means 'certainly this feature' in an integer segmentation (see tools.seg_scale)."""
+    return 127.0 if np.dtype(dtype) == np.int8 else 255.0
+
+
 class VolumeModel:
     def __init__(self, data, feature_definition, pixel_size):
         self.data = gaussian_filter(data.astype(np.float32), sigma=feature_definition['sigma'] / max(1.0, pixel_size))
 
         # normalize to roughly 0..1 so the ray-trace shader's fixed thresholds apply (mirrors SurfaceModel)
-        if data.dtype == np.int8:
-            self.data /= 127.0
-        elif data.dtype == np.uint16:
-            self.data /= 255.0
-        elif data.dtype == np.float32:
+        if data.dtype.kind == 'f':
             self.data[self.data == 2] = 0  # easymode 3D data hack, see SurfaceModel
+        else:
+            self.data /= _seg_scale(data.dtype)
 
         self.data[0, :, :] = 0
         self.data[-1, :, :] = 0
@@ -544,12 +547,10 @@ class SurfaceModel:
 
         self.level = feature_definition['threshold']
 
-        if self.data.dtype == np.float32:
+        if self.data.dtype.kind == 'f':
             self.data[self.data == 2] = 0 # little hack for easymode 3D data + pom visualization, to be removed eventually
-        elif self.data.dtype == np.int8:
-            self.level *= 127
-        elif self.data.dtype == np.uint16:
-            self.level *= 255
+        else:
+            self.level *= _seg_scale(self.data.dtype)   # int8 0-127; uint16 (older Ais), uint8, int16 0-255
 
         self.dust = feature_definition['dust']
         self.alpha = 1.0
