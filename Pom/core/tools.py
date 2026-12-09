@@ -1227,7 +1227,7 @@ def _create_mask_for_tomogram(tomo_name, samplers_parsed, final_dust=0.0):
     for sampler in samplers_parsed:
         # Need apix to translate Angstrom to voxels; fall back to segmentation apix if needed.
         if apix is None or apix == 0:
-            seg_path = get_segmentation_for_tomogram(tomo_name, sampler[1])
+            seg_path = get_segmentation_for_tomogram(tomo_name, sampler[0])
             if seg_path is None:
                 continue
             with mrcfile.open(seg_path, header_only=True, permissive=True) as mrc:
@@ -1239,7 +1239,7 @@ def _create_mask_for_tomogram(tomo_name, samplers_parsed, final_dust=0.0):
         if mask is None:
             mask = np.zeros(m.shape, dtype=bool)
         if m.shape != mask.shape:
-            print(f"  {tomo_name}: skipping {sampler[1]} - shape {m.shape} != mask shape {mask.shape}")
+            print(f"  {tomo_name}: skipping {sampler[0]} - shape {m.shape} != mask shape {mask.shape}")
             continue
         if sampler[4]:  # subtract
             mask &= ~m
