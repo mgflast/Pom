@@ -64,20 +64,22 @@ def _get_cmd_path():
     return os.path.join(cmd_dir, "pom_to_ais.cmd")
 
 def open_in_ais(tomo_name):
+    """Ask a running Ais to open this tomogram. Returns an error message, or None."""
     from Pom.core.tools import get_tomogram_by_name
-    cmd_path = _get_cmd_path()
-    with open(cmd_path, 'a') as f:
-        mrc_path = os.path.abspath(get_tomogram_by_name(tomo_name))
-        aislink_path = mrc_path.replace('.mrc', '.aislink')
-        if os.path.exists(aislink_path):  # .aislink is used in easymode+Pom
-            scns_path = f'Z:/compu_projects/easymode/volumes_cryocare/{open(aislink_path).read().strip()}'.replace('.mrc', '.scns')
-            f.write(f"open\t{scns_path}\n")
-        else:
-            scns_path = mrc_path.replace('.mrc', '.scns')
-            if os.path.exists(scns_path):
-                f.write(f"open\t{scns_path}\n")
-            else:
-                f.write(f"open\t{mrc_path}\n")
+    tomo_path = os.path.abspath(get_tomogram_by_name(tomo_name))
+    stem, ext = os.path.splitext(tomo_path)   # the extension may be .mrc or .zarr
+    aislink_path = stem + '.aislink'
+    if os.path.isfile(aislink_path):  # .aislink is used in easymode+Pom
+        target = f'Z:/compu_projects/easymode/volumes_cryocare/{open(aislink_path).read().strip()}'.replace('.mrc', '.scns')
+    elif os.path.isfile(stem + '.scns'):
+        target = stem + '.scns'
+    elif ext == '.zarr':
+        return f"Ais cannot open .zarr tomograms yet ({os.path.basename(tomo_path)})."
+    else:
+        target = tomo_path
+    with open(_get_cmd_path(), 'a') as f:
+        f.write(f"open\t{target}\n")
+    return None
 
 # Query params. Links must percent-encode the tomo name (quote/encodeURIComponent
 # on the linking pages) so '+' arrives as %2B; Streamlit's parse_qs then decodes it
@@ -121,7 +123,9 @@ with column_base:
     if file_found:
         columns = st.columns([1.2, 5, 1.5], vertical_alignment="bottom")
         if columns[0].button("Open in Ais", type="primary", width="stretch"):
-            open_in_ais(tomo_name)
+            ais_error = open_in_ais(tomo_name)
+            if ais_error:
+                st.warning(ais_error)
     else:
         columns = st.columns([0.01, 5, 2], vertical_alignment="bottom")
 
