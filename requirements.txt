@@ -1,5 +1,5 @@
 mrcfile>=1.5.3
-zarrfile>=0.1.0
+zarrfile>=0.2.1
 numpy<2.0
 tifffile>=2024.8.30
 pandas
