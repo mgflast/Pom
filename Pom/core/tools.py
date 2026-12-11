@@ -8,7 +8,7 @@ from tqdm import tqdm
 import pandas as pd
 from scipy import ndimage
 
-# Tomograms and segmentations are .mrc files or .zarr stores (directories). A segmentation's values
+# Tomograms and segmentations are .mrc files or .zarr stores (a zip file or a directory). A segmentation's values
 # are 0-127 when it is int8 (the Ais/easymode default), 0.0-1.0 when it is float, and 0-255 for any
 # other integer type (uint16 from Ais up to 1.2.43, uint8, int16).
 PLACEHOLDER_SHAPE = (10, 10, 10)   # the claim file Ais/easymode write while a tomogram is being segmented
@@ -474,7 +474,7 @@ def _is_placeholder(path, threshold_kb=10):
     .zarr store by its shape, because zarr skips all-zero chunks, so an empty but real segmentation
     can be tiny. A store whose header cannot be read is unfinished."""
     try:
-        if os.path.isdir(path):
+        if path.endswith('.zarr') or os.path.isdir(path):
             with mrcfile.open(path, header_only=True) as m:
                 return (int(m.header.nz), int(m.header.ny), int(m.header.nx)) == PLACEHOLDER_SHAPE
         return os.path.getsize(path) < threshold_kb * 1024

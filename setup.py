@@ -9,7 +9,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='Pom-cryoET',
-    version='1.2.3',
+    version='1.2.4',
     packages=find_packages(),
     entry_points={'console_scripts': ['pom=Pom.main:main']},
     license='GPL v3',
@@ -27,7 +27,7 @@ setup(
         "starfile",
         "tqdm",
         "mrcfile",
-        "zarrfile>=0.2.1",
+        "zarrfile>=0.3.0",
         "scipy",
         "glfw",
         "pyopengl",
